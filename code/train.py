@@ -1,4 +1,5 @@
 import argparse
+import math
 
 import pandas as pd
 import torch
@@ -49,6 +50,7 @@ lora = LoraConfig(
 model = get_peft_model(model, lora)
 model.print_trainable_parameters()
 
+steps = math.ceil(len(examples) / 8 * args.epochs)
 training_args = TrainingArguments(
     output_dir=args.out,
     num_train_epochs=args.epochs,
@@ -56,7 +58,7 @@ training_args = TrainingArguments(
     gradient_accumulation_steps=8,
     learning_rate=args.lr,
     lr_scheduler_type="cosine",
-    warmup_ratio=0.03,
+    warmup_steps=math.ceil(0.03 * steps),
     bf16=True,
     gradient_checkpointing=True,
     gradient_checkpointing_kwargs={"use_reentrant": False},
