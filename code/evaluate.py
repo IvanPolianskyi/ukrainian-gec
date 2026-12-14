@@ -1,42 +1,25 @@
-import argparse
-import csv
-from pathlib import Path
+import os
+import sys
 
 import pandas as pd
 
 from metric import score
 
+pred_file = sys.argv[1]
+name = sys.argv[2] if len(sys.argv) > 2 else None
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("pred")
-    parser.add_argument("--gold", default="data/val.csv")
-    parser.add_argument("--name", default=None)
-    parser.add_argument("--log", default="results/val_scores.csv")
-    args = parser.parse_args()
+val = pd.read_csv("data/val.csv")
+pred = pd.read_csv(pred_file, keep_default_na=False)
+df = val.merge(pred, on="id")
+if len(df) < len(val):
+    print(f"only {len(df)} of {len(val)} docs have predictions")
 
-    gold = pd.read_csv(args.gold)
-    pred = pd.read_csv(args.pred, keep_default_na=False)
-    df = gold.merge(pred, on="id", how="inner")
-    if len(df) < len(gold):
-        print(f"warning: scoring only {len(df)} of {len(gold)} docs")
+res = score(df.source, df.target, df.correction)
+print(f"F1 {res['f1']:.4f} | P {res['precision']:.4f} | R {res['recall']:.4f} "
+      f"| tp {res['tp']} fp {res['fp']} fn {res['fn']}")
 
-    result = score(df.source, df.target, df.correction)
-    unchanged = (df.correction.str.strip() == df.source.str.strip()).mean()
-    print(f"F1 {result['f1']:.4f} | P {result['precision']:.4f} | R {result['recall']:.4f} "
-          f"| tp {result['tp']} fp {result['fp']} fn {result['fn']} | unchanged {unchanged:.1%}")
-
-    if args.name:
-        log = Path(args.log)
-        log.parent.mkdir(exist_ok=True)
-        new = not log.exists()
-        with log.open("a", encoding="utf-8", newline="") as f:
-            writer = csv.writer(f)
-            if new:
-                writer.writerow(["name", "n_docs", "f1", "precision", "recall", "tp", "fp", "fn"])
-            writer.writerow([args.name, len(df), round(result["f1"], 4), round(result["precision"], 4),
-                             round(result["recall"], 4), result["tp"], result["fp"], result["fn"]])
-
-
-if __name__ == "__main__":
-    main()
+if name:
+    os.makedirs("results", exist_ok=True)
+    log = "results/val_scores.csv"
+    row = pd.DataFrame([{"name": name, "docs": len(df), **res}])
+    row.to_csv(log, mode="a", header=not os.path.exists(log), index=False)

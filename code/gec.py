@@ -11,61 +11,56 @@ SYSTEM = (
 )
 
 
-def encode_prompt(tokenizer, source, system=SYSTEM):
-    messages = [{"role": "system", "content": system}, {"role": "user", "content": source}]
+def make_prompt(tokenizer, text):
+    messages = [
+        {"role": "system", "content": SYSTEM},
+        {"role": "user", "content": text},
+    ]
     return tokenizer.apply_chat_template(messages, tokenize=True, add_generation_prompt=True, return_dict=False)
 
 
-def load_model(model_name=MODEL, adapter=None):
+def load_model(adapter=None, model_name=MODEL):
     revision = REVISION if model_name == MODEL else None
-    tokenizer = AutoTokenizer.from_pretrained(adapter or model_name, revision=None if adapter else revision)
-    bf16 = torch.cuda.get_device_capability(0)[0] >= 8
+    tokenizer = AutoTokenizer.from_pretrained(model_name, revision=revision)
     model = AutoModelForCausalLM.from_pretrained(
-        model_name, revision=revision, torch_dtype=torch.bfloat16 if bf16 else torch.float16,
-        device_map={"": 0}, attn_implementation="sdpa",
+        model_name, revision=revision, dtype=torch.bfloat16, device_map="cuda"
     )
     if adapter:
         from peft import PeftModel
-        model = PeftModel.from_pretrained(model, adapter)
-        model = model.merge_and_unload()
+        model = PeftModel.from_pretrained(model, adapter).merge_and_unload()
     model.eval()
     return model, tokenizer
 
 
-def predict_batch(model, tokenizer, sources, system=SYSTEM, max_new_tokens=3072,
-                  context_limit=8192, batch_size=4, log_every=0):
-    prompts = [encode_prompt(tokenizer, s, system) for s in sources]
-    if any(len(p) >= context_limit for p in prompts):
-        raise ValueError("An input exceeds the inference context budget.")
-    budgets = [min(context_limit - len(p), max_new_tokens) for p in prompts]
-    order = sorted(range(len(prompts)), key=lambda i: len(prompts[i]))
-    device = model.get_input_embeddings().weight.device
-    eos = model.generation_config.eos_token_id
-    stop_ids = {eos} if isinstance(eos, int) else set(eos or [tokenizer.eos_token_id])
-    results = [None] * len(prompts)
+@torch.no_grad()
+def correct(model, tokenizer, texts, batch_size=8):
+    prompts = [make_prompt(tokenizer, t) for t in texts]
+    # short texts together so there is less padding
+    order = sorted(range(len(texts)), key=lambda i: len(prompts[i]))
+    results = list(texts)
+    failed = 0
 
-    for start in range(0, len(order), batch_size):
-        indices = order[start:start + batch_size]
-        width = max(len(prompts[i]) for i in indices)
-        padding = [width - len(prompts[i]) for i in indices]
-        input_ids = torch.tensor([[tokenizer.pad_token_id] * pad + prompts[i]
-                                  for i, pad in zip(indices, padding)], device=device)
-        attention = torch.tensor([[0] * pad + [1] * (width - pad) for pad in padding], device=device)
-        # an edited text is never much longer than its source
-        limit = max(min(budgets[i], 2 * len(prompts[i]) + 64) for i in indices)
-        with torch.inference_mode():
-            outputs = model.generate(
-                input_ids=input_ids, attention_mask=attention, do_sample=False,
-                max_new_tokens=limit, use_cache=True, pad_token_id=tokenizer.pad_token_id,
-            )[:, width:].tolist()
-        for i, tokens in zip(indices, outputs):
-            eos_index = next((k for k, t in enumerate(tokens) if t in stop_ids), None)
-            if eos_index is None:
-                results[i] = (sources[i], "copy_on_generation_limit")
+    for b in range(0, len(order), batch_size):
+        idx = order[b:b + batch_size]
+        width = max(len(prompts[i]) for i in idx)
+        ids = [[tokenizer.pad_token_id] * (width - len(prompts[i])) + prompts[i] for i in idx]
+        mask = [[0] * (width - len(prompts[i])) + [1] * len(prompts[i]) for i in idx]
+        out = model.generate(
+            input_ids=torch.tensor(ids, device=model.device),
+            attention_mask=torch.tensor(mask, device=model.device),
+            max_new_tokens=2 * width,
+            do_sample=False,
+            pad_token_id=tokenizer.pad_token_id,
+        )
+        for i, tokens in zip(idx, out[:, width:].tolist()):
+            if tokenizer.eos_token_id not in tokens and tokenizer.pad_token_id not in tokens:
+                failed += 1  # ran out of tokens, keep the original
                 continue
-            text = tokenizer.decode(tokens[:eos_index], skip_special_tokens=True,
-                                    clean_up_tokenization_spaces=False).strip()
-            results[i] = (text, "generated") if text else (sources[i], "copy_on_empty_output")
-        if log_every and (start // batch_size) % log_every == 0:
-            print(f"  {min(start + batch_size, len(order))}/{len(order)} done", flush=True)
+            text = tokenizer.decode(tokens, skip_special_tokens=True).strip()
+            if text:
+                results[i] = text
+        print(f"{min(b + batch_size, len(order))}/{len(order)}", flush=True)
+
+    if failed:
+        print(f"{failed} texts hit the length limit and were left unchanged")
     return results

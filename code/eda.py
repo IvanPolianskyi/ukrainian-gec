@@ -1,117 +1,81 @@
-import argparse
 from collections import Counter
-from pathlib import Path
 
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-import numpy as np
 import pandas as pd
+from transformers import AutoTokenizer
 
 from metric import extract_edits, tokenize
 
+train = pd.read_csv("data/train.csv")
+test = pd.read_csv("data/test.csv")
+print("train", len(train), "test", len(test))
+print("corpus:", train.corpus.value_counts().to_dict())
+print("source == target:", (train.source == train.target).sum())
 
-def edit_type(source_tokens, edit):
-    start, end, after = edit
-    before = source_tokens[start:end]
-    tokens = list(before) + list(after)
-    if all(not t[0].isalnum() for t in tokens):
+
+def edit_type(before, after):
+    if all(not t[0].isalnum() for t in before + after):
         return "punctuation"
     if not before:
         return "insert word"
     if not after:
         return "delete word"
     if len(before) == 1 and len(after) == 1:
-        if before[0].lower() == after[0].lower():
-            return "case"
-        return "replace word"
+        return "case" if before[0].lower() == after[0].lower() else "replace word"
     return "multi-token"
 
 
-def describe(df):
-    rows = []
-    for source, target in zip(df.source, df.target):
-        src = tokenize(source)
-        edits = extract_edits(src, tokenize(target))
-        rows.append({
-            "src_chars": len(source),
-            "src_tokens": len(src),
-            "n_edits": len(edits),
-            "types": [edit_type(src, e) for e in edits],
-            "pairs": [(" ".join(src[s:e]) or "∅", " ".join(a) or "∅") for s, e, a in edits],
-        })
-    return pd.DataFrame(rows)
+n_edits, n_tokens = [], []
+types, pairs = Counter(), Counter()
+for src, tgt in zip(train.source, train.target):
+    src_tok = tokenize(src)
+    edits = extract_edits(src_tok, tokenize(tgt))
+    n_edits.append(len(edits))
+    n_tokens.append(len(src_tok))
+    for start, end, after in edits:
+        before = src_tok[start:end]
+        types[edit_type(list(before), list(after))] += 1
+        pairs[(" ".join(before) or "∅", " ".join(after) or "∅")] += 1
 
+stats = pd.DataFrame({"chars": train.source.str.len(), "tokens": n_tokens, "edits": n_edits})
+stats["edits_per_token"] = stats.edits / stats.tokens
+print(stats.describe().round(3))
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--data", default="data/train.csv")
-    parser.add_argument("--test", default="data/test.csv")
-    parser.add_argument("--images", default="images")
-    parser.add_argument("--tokenizer", default="Qwen/Qwen3-4B-Instruct-2507")
-    args = parser.parse_args()
+total = sum(types.values())
+print("\nedit types:")
+for t, c in types.most_common():
+    print(f"  {t:<14} {c:>6}  {c / total:.1%}")
 
-    train = pd.read_csv(args.data)
-    test = pd.read_csv(args.test)
-    stats = describe(train)
-    stats["density"] = stats.n_edits / stats.src_tokens
+print("\ntop edits:")
+for (a, b), c in pairs.most_common(25):
+    print(f"  {c:>5}  {a} -> {b}")
 
-    print(f"train {len(train)} docs, test {len(test)} docs")
-    print("corpus:", train.corpus.value_counts().to_dict())
-    print("unchanged docs:", int((train.source == train.target).sum()))
-    print("duplicate sources:", int(train.source.duplicated().sum()))
-    print("\nper document:")
-    print(stats[["src_chars", "src_tokens", "n_edits", "density"]].describe().round(3).to_string())
+tok = AutoTokenizer.from_pretrained("Qwen/Qwen3-4B-Instruct-2507")
+src_len = train.source.map(lambda t: len(tok.encode(t)))
+tgt_len = train.target.map(lambda t: len(tok.encode(t)))
+print("\nqwen tokens train:", src_len.describe().round(0).to_dict())
+print("qwen tokens test:", test.source.map(lambda t: len(tok.encode(t))).describe().round(0).to_dict())
+for limit in [1024, 2048, 3072]:
+    # ~80 tokens go to the system prompt and chat template
+    print(f"fit in {limit}: {(src_len + tgt_len + 80 <= limit).mean():.1%}")
 
-    types = Counter(t for ts in stats.types for t in ts)
-    total = sum(types.values())
-    print("\nedit types:")
-    for name, count in types.most_common():
-        print(f"  {name:<14} {count:>6}  {count / total:.1%}")
+fig, ax = plt.subplots(1, 3, figsize=(15, 4))
+ax[0].hist(train.source.str.len(), bins=50, alpha=0.6, label="train")
+ax[0].hist(test.source.str.len(), bins=50, alpha=0.6, label="test")
+ax[0].set_title("Document length, chars")
+ax[0].legend()
+ax[1].hist(stats.edits, bins=50)
+ax[1].set_title("Edits per document")
+ax[2].hist(stats.edits_per_token, bins=50)
+ax[2].set_title("Edits per token")
+plt.tight_layout()
+plt.savefig("images/eda_docs.png", dpi=120)
 
-    pairs = Counter(p for ps in stats.pairs for p in ps)
-    print("\nmost common edits:")
-    for (before, after), count in pairs.most_common(25):
-        print(f"  {count:>5}  {before} -> {after}")
-
-    try:
-        from transformers import AutoTokenizer
-        tok = AutoTokenizer.from_pretrained(args.tokenizer)
-        src_len = np.array([len(tok.encode(t)) for t in train.source])
-        tgt_len = np.array([len(tok.encode(t)) for t in train.target])
-        test_len = np.array([len(tok.encode(t)) for t in test.source])
-        print("\nqwen tokens, train source:", pd.Series(src_len).describe().round(0).to_dict())
-        print("qwen tokens, test source:", pd.Series(test_len).describe().round(0).to_dict())
-        for limit in (1024, 1536, 2048, 3072):
-            fits = ((src_len + tgt_len + 80) <= limit).mean()
-            print(f"  pairs that fit in {limit} tokens: {fits:.1%}")
-    except Exception as e:
-        src_len = test_len = None
-        print("tokenizer skipped:", e)
-
-    out = Path(args.images)
-    out.mkdir(exist_ok=True)
-
-    fig, axes = plt.subplots(1, 3, figsize=(15, 4))
-    axes[0].hist(train.source.str.len(), bins=50, alpha=0.6, label="train")
-    axes[0].hist(test.source.str.len(), bins=50, alpha=0.6, label="test")
-    axes[0].set_title("Document length, chars")
-    axes[0].legend()
-    axes[1].hist(stats.n_edits, bins=50)
-    axes[1].set_title("Edits per document")
-    axes[2].hist(stats.density, bins=50)
-    axes[2].set_title("Edits per source token")
-    fig.tight_layout()
-    fig.savefig(out / "eda_docs.png", dpi=120)
-
-    fig, ax = plt.subplots(figsize=(7, 4))
-    names, counts = zip(*types.most_common())
-    ax.barh(names[::-1], counts[::-1])
-    ax.set_title("Edit types in train")
-    fig.tight_layout()
-    fig.savefig(out / "eda_edit_types.png", dpi=120)
-    print(f"\nplots saved to {out}/")
-
-
-if __name__ == "__main__":
-    main()
+plt.figure(figsize=(7, 4))
+names = [t for t, _ in types.most_common()][::-1]
+plt.barh(names, [types[t] for t in names])
+plt.title("Edit types in train")
+plt.tight_layout()
+plt.savefig("images/eda_edit_types.png", dpi=120)

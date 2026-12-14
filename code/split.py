@@ -1,38 +1,24 @@
-import argparse
-from pathlib import Path
+import os
 
 import pandas as pd
 
+VAL_SIZE = 150
+IDS_FILE = "code/splits/val_ids.txt"
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--data", default="data/train.csv")
-    parser.add_argument("--val-size", type=int, default=150)
-    parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--ids", default="code/splits/val_ids.txt")
-    args = parser.parse_args()
+df = pd.read_csv("data/train.csv")
 
-    df = pd.read_csv(args.data)
-    ids_path = Path(args.ids)
+if os.path.exists(IDS_FILE):
+    val_ids = open(IDS_FILE, encoding="utf-8").read().split()
+else:
+    # sample from each length bucket so long texts also get into val
+    bucket = pd.qcut(df.source.str.len(), 5, labels=False)
+    val = df.groupby(bucket).sample(frac=VAL_SIZE / len(df), random_state=42)
+    val_ids = sorted(val.id)
+    os.makedirs(os.path.dirname(IDS_FILE), exist_ok=True)
+    with open(IDS_FILE, "w", encoding="utf-8") as f:
+        f.write("\n".join(val_ids) + "\n")
 
-    if ids_path.exists():
-        val_ids = set(ids_path.read_text(encoding="utf-8").split())
-    else:
-        # stratify by length so long documents show up in validation too
-        bucket = pd.qcut(df.source.str.len(), 5, labels=False)
-        frac = args.val_size / len(df)
-        val = df.groupby(bucket, group_keys=False).sample(frac=frac, random_state=args.seed)
-        val_ids = set(val.id)
-        ids_path.parent.mkdir(parents=True, exist_ok=True)
-        ids_path.write_text("\n".join(sorted(val_ids)) + "\n", encoding="utf-8")
-
-    is_val = df.id.isin(val_ids)
-    out = Path(args.data).parent
-    df[~is_val].to_csv(out / "train_split.csv", index=False)
-    df[is_val].to_csv(out / "val.csv", index=False)
-    print(f"train_split {int((~is_val).sum())} | val {int(is_val.sum())}")
-    print("val chars:", df[is_val].source.str.len().describe().round(0).to_dict())
-
-
-if __name__ == "__main__":
-    main()
+is_val = df.id.isin(val_ids)
+df[~is_val].to_csv("data/train_split.csv", index=False)
+df[is_val].to_csv("data/val.csv", index=False)
+print("train", (~is_val).sum(), "val", is_val.sum())
