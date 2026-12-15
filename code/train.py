@@ -17,20 +17,50 @@ parser.add_argument("--lr", type=float, default=2e-4)
 parser.add_argument("--rank", type=int, default=16)
 parser.add_argument("--max-len", type=int, default=3072)
 parser.add_argument("--qlora", action="store_true")
+parser.add_argument("--split-long", action="store_true", help="cut too long docs by paragraphs instead of skipping them")
 args = parser.parse_args()
 
 set_seed(42)
 tokenizer = AutoTokenizer.from_pretrained(MODEL, revision=REVISION)
 
-df = pd.read_csv(args.data)
-examples = []
-for src, tgt in zip(df.source, df.target):
+def make_example(src, tgt):
     prompt = make_prompt(tokenizer, src)
     answer = tokenizer.encode(tgt, add_special_tokens=False) + [tokenizer.eos_token_id]
-    if len(prompt) + len(answer) <= args.max_len:
-        # loss only on the answer
-        examples.append({"input_ids": prompt + answer, "labels": [-100] * len(prompt) + answer})
-print(f"{len(examples)} examples, {len(df) - len(examples)} too long")
+    # loss only on the answer
+    return {"input_ids": prompt + answer, "labels": [-100] * len(prompt) + answer}
+
+
+def split_by_paragraphs(src, tgt):
+    src_lines, tgt_lines = src.split("\n"), tgt.split("\n")
+    if len(src_lines) != len(tgt_lines):
+        return []
+    parts, start = [], 0
+    while start < len(src_lines):
+        end = start + 1
+        if len(make_example(src_lines[start], tgt_lines[start])["input_ids"]) > args.max_len:
+            return []
+        # add paragraphs while the chunk still fits
+        while end < len(src_lines):
+            ex = make_example("\n".join(src_lines[start:end + 1]), "\n".join(tgt_lines[start:end + 1]))
+            if len(ex["input_ids"]) > args.max_len:
+                break
+            end += 1
+        parts.append(make_example("\n".join(src_lines[start:end]), "\n".join(tgt_lines[start:end])))
+        start = end
+    return parts
+
+
+df = pd.read_csv(args.data)
+examples, skipped = [], 0
+for src, tgt in zip(df.source, df.target):
+    ex = make_example(src, tgt)
+    if len(ex["input_ids"]) <= args.max_len:
+        examples.append(ex)
+    elif args.split_long and (parts := split_by_paragraphs(src, tgt)):
+        examples.extend(parts)
+    else:
+        skipped += 1
+print(f"{len(examples)} examples, {skipped} too long docs skipped")
 
 quant = None
 if args.qlora:
