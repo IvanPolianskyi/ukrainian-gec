@@ -26,7 +26,6 @@ tokenizer = AutoTokenizer.from_pretrained(MODEL, revision=REVISION)
 def make_example(src, tgt):
     prompt = make_prompt(tokenizer, src)
     answer = tokenizer.encode(tgt, add_special_tokens=False) + [tokenizer.eos_token_id]
-    # loss only on the answer
     return {"input_ids": prompt + answer, "labels": [-100] * len(prompt) + answer}
 
 
@@ -39,7 +38,6 @@ def split_by_paragraphs(src, tgt):
         end = start + 1
         if len(make_example(src_lines[start], tgt_lines[start])["input_ids"]) > args.max_len:
             return []
-        # add paragraphs while the chunk still fits
         while end < len(src_lines):
             ex = make_example("\n".join(src_lines[start:end + 1]), "\n".join(tgt_lines[start:end + 1]))
             if len(ex["input_ids"]) > args.max_len:

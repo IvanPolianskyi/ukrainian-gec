@@ -58,7 +58,6 @@ tgt_len = train.target.map(lambda t: len(tok.encode(t)))
 print("\nqwen tokens train:", src_len.describe().round(0).to_dict())
 print("qwen tokens test:", test.source.map(lambda t: len(tok.encode(t))).describe().round(0).to_dict())
 for limit in [1024, 2048, 3072]:
-    # ~80 tokens go to the system prompt and chat template
     print(f"fit in {limit}: {(src_len + tgt_len + 80 <= limit).mean():.1%}")
 
 fig, ax = plt.subplots(1, 3, figsize=(15, 4))

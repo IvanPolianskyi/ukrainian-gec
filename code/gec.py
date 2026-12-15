@@ -35,7 +35,6 @@ def load_model(adapter=None, model_name=MODEL):
 @torch.no_grad()
 def correct(model, tokenizer, texts, batch_size=8):
     prompts = [make_prompt(tokenizer, t) for t in texts]
-    # short texts together so there is less padding
     order = sorted(range(len(texts)), key=lambda i: len(prompts[i]))
     results = list(texts)
     failed = 0
@@ -54,7 +53,7 @@ def correct(model, tokenizer, texts, batch_size=8):
         )
         for i, tokens in zip(idx, out[:, width:].tolist()):
             if tokenizer.eos_token_id not in tokens and tokenizer.pad_token_id not in tokens:
-                failed += 1  # ran out of tokens, keep the original
+                failed += 1
                 continue
             text = tokenizer.decode(tokens, skip_special_tokens=True).strip()
             if text:

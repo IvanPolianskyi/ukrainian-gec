@@ -10,7 +10,6 @@ df = pd.read_csv("data/train.csv")
 if os.path.exists(IDS_FILE):
     val_ids = open(IDS_FILE, encoding="utf-8").read().split()
 else:
-    # sample from each length bucket so long texts also get into val
     bucket = pd.qcut(df.source.str.len(), 5, labels=False)
     val = df.groupby(bucket).sample(frac=VAL_SIZE / len(df), random_state=42)
     val_ids = sorted(val.id)
